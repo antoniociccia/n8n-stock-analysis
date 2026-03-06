@@ -1,0 +1,206 @@
+{
+  "name": "Stock Analysis - Buy/Sell Signals",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "trigger-manual",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [80, 300]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 1 }]
+        }
+      },
+      "id": "trigger-schedule",
+      "name": "Every Hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [80, 500]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// ========================================\n// SIMBOLI DA MONITORARE - MODIFICA QUI\n// ========================================\n// AZIONI\nconst STOCKS = ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'TSLA', 'NVDA', 'META'];\n// ETF\nconst ETFS = ['SPY', 'QQQ', 'VOO', 'VTI', 'ARKK', 'IWM', 'EEM', 'GLD', 'TLT'];\nconst SYMBOLS = [...STOCKS, ...ETFS];\n\nreturn SYMBOLS.map(s => ({\n  json: {\n    symbol: s,\n    yahooUrl: 'https://query1.finance.yahoo.com/v8/finance/chart/' + s + '?interval=1d&range=1y'\n  }\n}));"
+      },
+      "id": "define-symbols",
+      "name": "Define Symbols",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [320, 400]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.yahooUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "User-Agent", "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "http-yahoo",
+      "name": "Yahoo Finance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [560, 400],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nconst symbolItems = $('Define Symbols').all();\nconst results = [];\n\nfunction calcSMA(prices, period) {\n  if (prices.length < period) return null;\n  return prices.slice(-period).reduce((a, b) => a + b, 0) / period;\n}\n\nfunction calcRSI(prices, period) {\n  if (prices.length < period + 1) return null;\n  const recent = prices.slice(-(period + 1));\n  let gains = 0, losses = 0;\n  for (let i = 1; i < recent.length; i++) {\n    const diff = recent[i] - recent[i - 1];\n    if (diff > 0) gains += diff; else losses -= diff;\n  }\n  const avgGain = gains / period;\n  const avgLoss = losses / period;\n  if (avgLoss === 0) return 100;\n  return 100 - (100 / (1 + avgGain / avgLoss));\n}\n\nfunction calcEMA(prices, period) {\n  if (prices.length < period) return null;\n  const k = 2 / (period + 1);\n  let ema = prices.slice(0, period).reduce((a, b) => a + b, 0) / period;\n  for (let i = period; i < prices.length; i++) ema = prices[i] * k + ema * (1 - k);\n  return ema;\n}\n\nconst fmt = (v, d=2) => v !== null && v !== undefined ? Number(v).toFixed(d) : 'N/A';\n\nfor (let idx = 0; idx < items.length; idx++) {\n  const symbol = symbolItems[idx] ? symbolItems[idx].json.symbol : 'UNKNOWN';\n  const data = items[idx].json;\n  try {\n    const chart = data.chart;\n    if (!chart || !chart.result || chart.result.length === 0) {\n      results.push({ json: { symbol, error: data.message || 'No data from Yahoo Finance' } });\n      continue;\n    }\n    const result = chart.result[0];\n    const meta = result.meta;\n    const closes = (result.indicators.quote[0].close || []).filter(c => c !== null);\n    const volumes = (result.indicators.quote[0].volume || []).filter(v => v !== null);\n    const n = closes.length;\n    if (n === 0) { results.push({ json: { symbol, error: 'No price data' } }); continue; }\n\n    const price = meta.regularMarketPrice || closes[n-1];\n    const prevClose = meta.previousClose || closes[n-2] || price;\n    const currency = meta.currency || 'USD';\n\n    const sma20 = calcSMA(closes, 20);\n    const sma50 = calcSMA(closes, 50);\n    const sma200 = calcSMA(closes, 200);\n    const rsi14 = calcRSI(closes, 14);\n    const ema12 = calcEMA(closes, 12);\n    const ema26 = calcEMA(closes, 26);\n    const macd = (ema12 && ema26) ? ema12 - ema26 : null;\n\n    const pct = (cur, idx) => {\n      if (idx >= n || idx < 0) return null;\n      const past = closes[n - 1 - idx];\n      return past ? ((cur - past) / past * 100) : null;\n    };\n\n    const avgVol20 = volumes.length >= 20 ? volumes.slice(-20).reduce((a,b) => a+b, 0) / 20 : null;\n    const lastVol = volumes[volumes.length - 1];\n    const high52w = Math.max(...closes);\n    const low52w = Math.min(...closes);\n\n    results.push({ json: {\n      symbol, currency,\n      currentPrice: fmt(price),\n      dailyChange: fmt((price - prevClose) / prevClose * 100) + '%',\n      weeklyChange: fmt(pct(price, 5)) + '%',\n      monthlyChange: fmt(pct(price, 22)) + '%',\n      threeMonthChange: fmt(pct(price, 66)) + '%',\n      sixMonthChange: fmt(pct(price, 132)) + '%',\n      annualChange: fmt(pct(price, Math.min(252, n-1))) + '%',\n      sma20: fmt(sma20), sma50: fmt(sma50), sma200: fmt(sma200),\n      priceVsSma20: sma20 ? fmt((price/sma20-1)*100)+'%' : 'N/A',\n      priceVsSma50: sma50 ? fmt((price/sma50-1)*100)+'%' : 'N/A',\n      priceVsSma200: sma200 ? fmt((price/sma200-1)*100)+'%' : 'N/A',\n      rsi14: fmt(rsi14, 1), macd: fmt(macd, 4),\n      volumeRatio: (avgVol20 && lastVol) ? fmt(lastVol/avgVol20) : 'N/A',\n      high52w: fmt(high52w), low52w: fmt(low52w),\n      pctFrom52wHigh: fmt((price-high52w)/high52w*100) + '%',\n      pctFrom52wLow: fmt((price-low52w)/low52w*100) + '%',\n      newsUrl: 'https://news.google.com/rss/search?q=' + encodeURIComponent(symbol + ' stock') + '&hl=en&gl=US&ceid=US:en'\n    }});\n  } catch(err) {\n    results.push({ json: { symbol, error: err.message, newsUrl: 'https://news.google.com/rss/search?q=stock+market&hl=en' } });\n  }\n}\nreturn results;"
+      },
+      "id": "calc-indicators",
+      "name": "Calc Indicators",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 400]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.newsUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "User-Agent", "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" },
+            { "name": "Accept", "value": "application/rss+xml, application/xml, text/xml" }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "http-news",
+      "name": "Google News RSS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1040, 400],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const newsItems = $input.all();\nconst stockItems = $('Calc Indicators').all();\nconst results = [];\n\nfor (let i = 0; i < stockItems.length; i++) {\n  const stock = { ...stockItems[i].json };\n  delete stock.newsUrl;\n\n  // Parse RSS XML\n  let xml = '';\n  if (i < newsItems.length) {\n    const raw = newsItems[i].json;\n    if (typeof raw === 'string') xml = raw;\n    else if (raw.data) xml = String(raw.data);\n    else xml = JSON.stringify(raw);\n  }\n\n  const headlines = [];\n  const re = /<item>[\\s\\S]*?<title>([\\s\\S]*?)<\\/title>[\\s\\S]*?<\\/item>/g;\n  let m; let count = 0;\n  while ((m = re.exec(xml)) !== null && count < 8) {\n    let t = m[1].replace(/<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>/g, '$1').trim();\n    t = t.replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'\"');\n    if (t) { headlines.push(t); count++; }\n  }\n\n  const posWords = ['surge','jump','rally','gain','rise','soar','bull','record','beat','upgrade','buy','strong','growth','profit','up','high'];\n  const negWords = ['crash','fall','drop','plunge','decline','bear','loss','miss','downgrade','sell','weak','risk','fear','cut','down','warn','low'];\n  let pos = 0, neg = 0;\n  for (const h of headlines) {\n    const lc = h.toLowerCase();\n    for (const w of posWords) if (lc.includes(w)) pos++;\n    for (const w of negWords) if (lc.includes(w)) neg++;\n  }\n  const total = pos + neg;\n  let sentiment = 'NEUTRAL';\n  if (total > 0) {\n    const ratio = pos / total;\n    if (ratio >= 0.65) sentiment = 'POSITIVE';\n    else if (ratio <= 0.35) sentiment = 'NEGATIVE';\n    else sentiment = 'MIXED';\n  }\n\n  results.push({ json: {\n    ...stock,\n    newsHeadlines: headlines,\n    newsCount: headlines.length,\n    sentiment, sentimentPos: pos, sentimentNeg: neg\n  }});\n}\nreturn results;"
+      },
+      "id": "parse-news",
+      "name": "Parse News & Merge",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1280, 400]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nconst stocks = items.map(i => i.json);\n\nlet prompt = 'Sei un analista finanziario esperto. Analizza i seguenti titoli azionari e fornisci raccomandazioni BUY, HOLD o SELL per ciascuno.\\n\\n';\nprompt += 'Considera: indicatori tecnici (SMA crossover, RSI >70/<30, MACD, trend), performance multi-timeframe, sentiment news, posizionamento 52w, volume.\\n\\n';\nprompt += '--- DATI ---\\n\\n';\n\nfor (const s of stocks) {\n  if (s.error) { prompt += '### ' + s.symbol + '\\nErrore: ' + s.error + '\\n\\n'; continue; }\n  prompt += '### ' + s.symbol + ' (' + s.currency + ')\\n';\n  prompt += 'Prezzo: $' + s.currentPrice + ' | Giorno: ' + s.dailyChange + ' | Settimana: ' + s.weeklyChange + ' | Mese: ' + s.monthlyChange + '\\n';\n  prompt += '3M: ' + s.threeMonthChange + ' | 6M: ' + s.sixMonthChange + ' | Anno: ' + s.annualChange + '\\n';\n  prompt += 'SMA20: $' + s.sma20 + ' (' + s.priceVsSma20 + ') | SMA50: $' + s.sma50 + ' (' + s.priceVsSma50 + ') | SMA200: $' + s.sma200 + ' (' + s.priceVsSma200 + ')\\n';\n  prompt += 'RSI(14): ' + s.rsi14 + ' | MACD: ' + s.macd + ' | Vol.Ratio: ' + s.volumeRatio + '\\n';\n  prompt += '52w High: $' + s.high52w + ' (' + s.pctFrom52wHigh + ') | Low: $' + s.low52w + ' (' + s.pctFrom52wLow + ')\\n';\n  prompt += 'Sentiment: ' + s.sentiment + ' (pos:' + s.sentimentPos + ' neg:' + s.sentimentNeg + ')\\n';\n  if (s.newsHeadlines && s.newsHeadlines.length > 0) {\n    prompt += 'News:\\n';\n    s.newsHeadlines.forEach((h, i) => { prompt += '  ' + (i+1) + '. ' + h + '\\n'; });\n  }\n  prompt += '\\n';\n}\n\nprompt += '--- FORMATO RISPOSTA ---\\n';\nprompt += 'Per OGNI titolo:\\n## [SYMBOL] - [BUY/HOLD/SELL]\\n';\nprompt += '**Forza segnale:** Forte/Moderato/Debole\\n**Target Price:** $XX | **Stop Loss:** $XX\\n';\nprompt += '**Analisi Tecnica:** (breve) | **Sentiment:** (breve) | **Rischi:** (breve)\\n\\n';\nprompt += 'Alla fine: **RIEPILOGO PORTAFOGLIO** con BUY piu forte, SELL urgenti, sentiment mercato, allocazione % consigliata.';\n\nconst requestBody = JSON.stringify({\n  model: 'anthropic/claude-sonnet-4',\n  messages: [\n    { role: 'system', content: 'Sei un analista finanziario quantitativo. Analisi dettagliate e actionable. Rispondi in italiano.' },\n    { role: 'user', content: prompt }\n  ],\n  max_tokens: 4000,\n  temperature: 0.3\n});\n\nreturn [{ json: { requestBody, stockCount: stocks.length, timestamp: new Date().toISOString() } }];"
+      },
+      "id": "build-prompt",
+      "name": "Build LLM Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1520, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.OPENROUTER_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.requestBody }}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "llm-call",
+      "name": "LLM Analysis (OpenRouter)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1760, 400]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const response = $input.first().json;\nconst choices = response.choices || [];\nconst analysis = choices.length > 0 ? choices[0].message.content : 'Nessuna analisi generata';\nconst model = response.model || 'unknown';\nconst ts = new Date().toISOString();\n\nconst header = '\\ud83d\\udcca STOCK ANALYSIS REPORT\\n\\ud83d\\udd52 ' + ts + '\\n\\ud83e\\udd16 ' + model + '\\n\\n';\nconst fullMsg = header + analysis;\n\n// Telegram max 4096 chars - split in chunks\nconst MAX = 4000;\nconst chunks = [];\nlet rem = fullMsg;\nwhile (rem.length > 0) {\n  if (rem.length <= MAX) { chunks.push(rem); break; }\n  let cut = rem.lastIndexOf('\\n', MAX);\n  if (cut < MAX / 2) cut = MAX;\n  chunks.push(rem.substring(0, cut));\n  rem = rem.substring(cut);\n}\n\nreturn chunks.map(text => ({\n  json: {\n    telegramBody: JSON.stringify({\n      chat_id: $env.TELEGRAM_CHAT_ID || 'YOUR_CHAT_ID',\n      text: text,\n      disable_web_page_preview: true\n    }),\n    analysis: analysis\n  }\n}));"
+      },
+      "id": "prepare-telegram",
+      "name": "Prepare Telegram",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2000, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.telegramBody }}",
+        "options": {}
+      },
+      "id": "send-telegram",
+      "name": "Send Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2240, 400],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [[{ "node": "Define Symbols", "type": "main", "index": 0 }]]
+    },
+    "Every Hour": {
+      "main": [[{ "node": "Define Symbols", "type": "main", "index": 0 }]]
+    },
+    "Define Symbols": {
+      "main": [[{ "node": "Yahoo Finance", "type": "main", "index": 0 }]]
+    },
+    "Yahoo Finance": {
+      "main": [[{ "node": "Calc Indicators", "type": "main", "index": 0 }]]
+    },
+    "Calc Indicators": {
+      "main": [[{ "node": "Google News RSS", "type": "main", "index": 0 }]]
+    },
+    "Google News RSS": {
+      "main": [[{ "node": "Parse News & Merge", "type": "main", "index": 0 }]]
+    },
+    "Parse News & Merge": {
+      "main": [[{ "node": "Build LLM Prompt", "type": "main", "index": 0 }]]
+    },
+    "Build LLM Prompt": {
+      "main": [[{ "node": "LLM Analysis (OpenRouter)", "type": "main", "index": 0 }]]
+    },
+    "LLM Analysis (OpenRouter)": {
+      "main": [[{ "node": "Prepare Telegram", "type": "main", "index": 0 }]]
+    },
+    "Prepare Telegram": {
+      "main": [[{ "node": "Send Telegram", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
